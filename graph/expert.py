@@ -1398,16 +1398,16 @@ async def expert_worker(state_: AgentState):
             return task_results
         cat = task.get("category", "general")
         logger.warning(
-            "?? Trivial rescue [%s]: all %d expert call(s) failed, answering with the judge %s",
+            "🛟 Trivial rescue [%s]: all %d expert call(s) failed, answering with the judge %s",
             cat, len(task_results), rescue_cfg["model"],
         )
-        await _report(f"?? Trivial rescue: experts failed, answering with {rescue_cfg['model']}")
+        await _report(f"🛟 Trivial rescue: experts failed, answering with {rescue_cfg['model']}")
         try:
             rescue = await run_single(rescue_cfg, task, i + 1, len(task_results) + 1)
         except RequestDeadlineExceeded:
             raise
         except Exception as exc:
-            logger.warning("?? Trivial rescue failed: %s", exc)
+            logger.warning("🛟 Trivial rescue failed: %s", exc)
             return task_results
         return [*task_results, rescue]
 

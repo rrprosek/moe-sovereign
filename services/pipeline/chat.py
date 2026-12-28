@@ -1992,7 +1992,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
             local_only=local_only,
         ):
             logger.info(
-                "? moe-auto trivial preflight not applicable: the global catalog "
+                "⚡ moe-auto trivial preflight not applicable: the global catalog "
                 "has no expert within this key's scope"
             )
             _moe_auto_trivial_preflight = False
