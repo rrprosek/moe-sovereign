@@ -21,7 +21,7 @@ from config import (
     PLANNER_MODEL as _PLANNER_MODEL_ENV, JUDGE_MODEL as _JUDGE_MODEL_ENV,
     PLANNER_ENDPOINT as _PLANNER_ENDPOINT_ENV, JUDGE_ENDPOINT_NAME as _JUDGE_ENDPOINT_ENV,
     EXPERT_MIN_DATAPOINTS, ROUTING_PATTERN_PRIOR_ENABLED,
-    ROUTING_PATTERN_PRIOR_K, ROUTING_PATTERN_PRIOR_CAP,
+    ROUTING_PATTERN_PRIOR_K, ROUTING_PATTERN_PRIOR_CAP, DYNAMIC_FREE_MODEL_BONUS,
 )
 
 logger = logging.getLogger("MOE-SOVEREIGN")
@@ -470,6 +470,25 @@ async def _get_thompson_score(
         return 0.5
 
 
+def _is_free_candidate(m: dict, meta: dict) -> bool:
+    """Does a routing candidate cost nothing per token?
+
+    Local hosts are free. A model on one of the key's own connections is free
+    only when that connection flags it (``free_policy``): ``model_metadata``
+    merges the tags of every user's connection with the same name, so its tag
+    could come from another user's account. On admin hosts the ``free`` tag in
+    ``model_metadata`` decides. Embedding and image models never count.
+    """
+    strengths = {str(s).lower() for s in meta.get("strengths") or []}
+    if strengths & _NON_CHAT_STRENGTHS:
+        return False
+    if m.get("is_local"):
+        return True
+    if m.get("user_conn"):
+        return bool(m.get("conn_free"))
+    return "free" in {str(t).lower() for t in meta.get("tags") or []}
+
+
 async def _score_and_allocate_model(category: str, models: list[dict], model_metadata: dict, local_only: bool, complexity: str = "moderate", interventions: list = None, force_weak: bool = False, query_embedding: Optional[Sequence[float]] = None) -> list[dict]:
     """Scores models based on parameter size, context window, warmed status, strengths, and Thompson Sampling."""
     if force_weak:
@@ -541,6 +560,14 @@ async def _score_and_allocate_model(category: str, models: list[dict], model_met
         param_size = meta.get("parameter_size_b", 7.0)
         size_bonus = param_size / 70.0  # Up to +1.0 bonus for large (70B+) models
 
+        # 3. Cost preference (opt-in): free models get a bonus, and the size bonus is
+        # capped so a huge paid model cannot outweigh it, the benchmark and the feedback.
+        is_free = _is_free_candidate(m, meta)
+        free_bonus = 0.0
+        if DYNAMIC_FREE_MODEL_BONUS > 0:
+            size_bonus = min(size_bonus, 1.0)
+            free_bonus = DYNAMIC_FREE_MODEL_BONUS if is_free else 0.0
+
         # Score calculation
         score = (
             -(ASLEEP_PENALTY if m.get("is_asleep") else 0.0) +
@@ -549,7 +576,8 @@ async def _score_and_allocate_model(category: str, models: list[dict], model_met
             W_BENCH * bench_val +
             W_FEEDBACK * t_sample +
             strength_match_bonus +
-            size_bonus
+            size_bonus +
+            free_bonus
         )
         
         scored_models.append({
@@ -557,6 +585,7 @@ async def _score_and_allocate_model(category: str, models: list[dict], model_met
             "model_name": m["model_name"],
             "endpoint": m["endpoint"],
             "score": score,
+            "is_free": is_free,
             "context_window": meta.get("context_window", 4096)
         })
         
@@ -581,6 +610,7 @@ async def _score_and_allocate_model(category: str, models: list[dict], model_met
                 "default": default_model
             })
             
+
     return scored_models
 
 
@@ -692,6 +722,16 @@ def _free_only_pool(models: list, user_connections: Optional[dict]) -> list:
     """
     owned = set(user_connections or {})
     return [m for m in models if m.get("is_local") or m.get("endpoint") in owned]
+
+
+def _json_list(value) -> list:
+    """A list column that may arrive as a Postgres array or as a JSON string."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value or "[]")
+        except ValueError:
+            return []
+    return list(value) if isinstance(value, (list, tuple)) else []
 
 
 def _is_local_url(url: str) -> bool:
@@ -1383,6 +1423,7 @@ async def get_dynamic_template(
                         "is_warmed":  False,
                         "is_local":   _is_local_url(conn_cfg.get("url", "")),
                         "user_conn":  True,
+                        "conn_free":  free_policy.connection_model_is_free(user_connections, conn_name, base),
                     })
             if user_pool:
                 models.extend(user_pool)
@@ -1403,7 +1444,7 @@ async def get_dynamic_template(
             pool = _get_pool()
             async with pool.connection() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("SELECT model_id, context_window, benchmark_scores, parameter_size_b, family, strengths FROM model_metadata")
+                    await cur.execute("SELECT model_id, context_window, benchmark_scores, parameter_size_b, family, strengths, tags FROM model_metadata")
                     rows = await cur.fetchall()
                     for r in rows:
                         if isinstance(r, dict):
@@ -1413,7 +1454,8 @@ async def get_dynamic_template(
                                 "benchmark_scores": r["benchmark_scores"] if isinstance(r["benchmark_scores"], dict) else json.loads(r["benchmark_scores"] or "{}"),
                                 "parameter_size_b": float(r["parameter_size_b"] or 7.0),
                                 "family": r["family"] or "other",
-                                "strengths": (r["strengths"] if isinstance(r["strengths"], list) else (json.loads(r["strengths"] or "[]") if isinstance(r["strengths"], str) else r["strengths"])) or []
+                                "strengths": (r["strengths"] if isinstance(r["strengths"], list) else (json.loads(r["strengths"] or "[]") if isinstance(r["strengths"], str) else r["strengths"])) or [],
+                                "tags": _json_list(r.get("tags")),
                             }
                         else:
                             model_metadata[r[0]] = {
@@ -1421,7 +1463,8 @@ async def get_dynamic_template(
                                 "benchmark_scores": r[2] if isinstance(r[2], dict) else json.loads(r[2] or "{}"),
                                 "parameter_size_b": float(r[3] or 7.0) if len(r) > 3 else 7.0,
                                 "family": (r[4] or "other") if len(r) > 4 else "other",
-                                "strengths": (r[5] if isinstance(r[5], list) else (json.loads(r[5] or "[]") if isinstance(r[5], str) else r[5])) if len(r) > 5 else []
+                                "strengths": (r[5] if isinstance(r[5], list) else (json.loads(r[5] or "[]") if isinstance(r[5], str) else r[5])) if len(r) > 5 else [],
+                                "tags": _json_list(r[6]) if len(r) > 6 else [],
                             }
 
         # Select Planner and Judge models dynamically using metadata

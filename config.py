@@ -412,6 +412,10 @@ TRIVIAL_LOW_CONF_RESCUE_ENABLED = os.getenv("TRIVIAL_LOW_CONF_RESCUE_ENABLED", "
 # When every expert of a planner-free trivial task fails (402, timeout, ...),
 # answer once with the request's judge model instead of returning no answer.
 TRIVIAL_JUDGE_RESCUE_ENABLED = os.getenv("TRIVIAL_JUDGE_RESCUE_ENABLED", "true").lower() in ("1", "true", "yes")
+# Dynamic templates: score bonus for free models (local hosts, models flagged free on the
+# key's own connection, admin hosts tagged "free" in model_metadata). 0 keeps cost-neutral
+# routing; a value above the other score components (e.g. 10) puts free models first.
+DYNAMIC_FREE_MODEL_BONUS  = float(os.getenv("DYNAMIC_FREE_MODEL_BONUS", "0"))
 EXPERT_TIER_BOUNDARY_B    = float(os.getenv("EXPERT_TIER_BOUNDARY_B",   "20"))
 EXPERT_MIN_SCORE          = float(os.getenv("EXPERT_MIN_SCORE",         "0.3"))
 EXPERT_MIN_DATAPOINTS     = int(os.getenv("EXPERT_MIN_DATAPOINTS",      "5"))

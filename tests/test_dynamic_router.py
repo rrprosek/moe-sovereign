@@ -608,3 +608,104 @@ async def test_cached_template_with_blocked_expert_is_skipped_but_kept(monkeypat
         tmpl = await get_dynamic_template("Explain TCP", user_id="u1")
     assert tmpl["id"] == "moe-dyn-usable"
     collection.delete.assert_not_called()
+
+
+_PAID_GIANT = {"model_id": "giant@paid-cloud", "model_name": "giant", "endpoint": "paid-cloud", "is_warmed": False, "is_local": False}
+_FREE_CLOUD = {"model_id": "mid:free@paid-cloud", "model_name": "mid:free", "endpoint": "paid-cloud", "is_warmed": False, "is_local": False}
+_LOCAL_MID = {"model_id": "mid:35b@LAN-GPU", "model_name": "mid:35b", "endpoint": "LAN-GPU", "is_warmed": False, "is_local": True}
+_EMBED_FREE = {**_FREE_CLOUD, "model_id": "embed:free@paid-cloud", "model_name": "embed:free"}
+_COST_METADATA = {
+    "giant@paid-cloud": {"benchmark_scores": {"mmlu": 95.0}, "parameter_size_b": 2800.0},
+    "mid:free@paid-cloud": {"benchmark_scores": {"mmlu": 60.0}, "parameter_size_b": 30.0, "tags": ["free"]},
+    "mid:35b@LAN-GPU": {"benchmark_scores": {"mmlu": 60.0}, "parameter_size_b": 35.0},
+    "embed:free@paid-cloud": {"strengths": ["embedding"], "tags": ["free"]},
+}
+
+
+@pytest.mark.asyncio
+async def test_free_model_bonus_off_keeps_cost_neutral_scoring():
+    from services import dynamic_router as dr
+
+    models = [_PAID_GIANT, _EMBED_FREE, _FREE_CLOUD, _LOCAL_MID]
+    with patch.object(dr, "DYNAMIC_FREE_MODEL_BONUS", 0.0), \
+         patch("services.dynamic_router._get_thompson_score", AsyncMock(return_value=0.5)), \
+         patch("random.random", return_value=1.0):
+        allocated = await _score_and_allocate_model("general", models, _COST_METADATA, local_only=False)
+    giant = allocated[0]
+    assert giant["model_id"] == "giant@paid-cloud"
+    # Uncapped size bonus as before: 2800 / 70 on top of 5 * 0.95 + 0.5.
+    assert giant["score"] == pytest.approx(40.0 + 4.75 + 0.5)
+    scores = {m["model_id"]: m["score"] for m in allocated}
+    assert scores["mid:free@paid-cloud"] == pytest.approx(3.0 + 0.5 + 30.0 / 70.0)
+    assert scores["mid:35b@LAN-GPU"] == pytest.approx(0.1 + 3.0 + 0.5 + 0.5)
+
+    # The causal swap still picks any runner-up, free or paid.
+    interventions = []
+    with patch.object(dr, "DYNAMIC_FREE_MODEL_BONUS", 0.0), \
+         patch("services.dynamic_router._get_thompson_score", AsyncMock(return_value=0.5)), \
+         patch("random.random", return_value=0.01), \
+         patch("random.randint", return_value=3) as randint:
+        allocated = await _score_and_allocate_model("general", models, _COST_METADATA, local_only=False,
+                                                    interventions=interventions)
+    randint.assert_called_once_with(1, 3)
+    assert allocated[3]["model_id"] == "giant@paid-cloud"
+    assert interventions[0]["default"] == "giant@paid-cloud"
+
+
+@pytest.mark.asyncio
+async def test_free_model_bonus_trusts_only_the_own_connection_flag():
+    from services import dynamic_router as dr
+
+    # model_metadata merges tags of same-named connections of all users.
+    metadata = {"big@own-cloud": {"parameter_size_b": 120.0, "tags": ["free"]},
+                "small@own-cloud": {"parameter_size_b": 8.0, "tags": ["free"]}}
+    big = {"model_id": "big@own-cloud", "model_name": "big", "endpoint": "own-cloud",
+           "is_warmed": False, "is_local": False, "user_conn": True, "conn_free": False}
+    small = {**big, "model_id": "small@own-cloud", "model_name": "small", "conn_free": True}
+    with patch.object(dr, "DYNAMIC_FREE_MODEL_BONUS", 10.0), \
+         patch("services.dynamic_router._get_thompson_score", AsyncMock(return_value=0.5)), \
+         patch("random.random", return_value=1.0):
+        allocated = await _score_and_allocate_model("general", [big, small], metadata, local_only=False)
+    assert [(m["model_id"], m["is_free"]) for m in allocated] == [
+        ("small@own-cloud", True), ("big@own-cloud", False)]
+
+
+@pytest.mark.asyncio
+async def test_free_model_bonus_reaches_template_experts():
+    from services import dynamic_router as dr
+
+    cluster = [{"model_id": "giant@OPS-CLOUD", "model_name": "giant", "endpoint": "OPS-CLOUD",
+                "is_warmed": False, "is_local": False},
+               {"model_id": "small@OPS-CLOUD", "model_name": "small", "endpoint": "OPS-CLOUD",
+                "is_warmed": False, "is_local": False}]
+    conns = {"own-cloud": {"url": "https://api.example.com/v1",
+                           "models_cache": [{"id": "chat-120b"}, {"id": "chat-8b", "tags": ["free"]}]}}
+    rows = [("giant@OPS-CLOUD", 131072, "{}", 900, "other", "[]", "[]"),
+            ("small@OPS-CLOUD", 131072, "{}", 8, "other", "[]", '["free"]'),
+            ("chat-120b@own-cloud", 131072, "{}", 120, "other", "[]", '["free"]'),
+            ("chat-8b@own-cloud", 131072, "{}", 8, "other", "[]", "[]")]
+
+    async def build(bonus, **kwargs):
+        with patch.object(dr, "DYNAMIC_FREE_MODEL_BONUS", bonus), \
+             patch.object(dr, "_onnx_session", _single_expert_session()), \
+             patch.object(dr, "_PLANNER_MODEL_ENV", "operator-model:30b"), \
+             patch.object(dr, "_PLANNER_ENDPOINT_ENV", ""), \
+             patch.object(dr, "_JUDGE_MODEL_ENV", "operator-model:30b"), \
+             patch.object(dr, "_JUDGE_ENDPOINT_ENV", ""), \
+             patch.object(dr, "_embedding_function", MagicMock(return_value=[[0.0] * 384])), \
+             patch.object(dr, "_match_template_candidates", AsyncMock(return_value=[])), \
+             patch.object(dr, "_get_cluster_state", AsyncMock(return_value=list(cluster))), \
+             patch.object(dr, "_save_template_to_db_and_cache", AsyncMock(return_value="moe-dyn-t")), \
+             patch.object(dr, "_get_pool", _metadata_pool(rows)), \
+             patch("random.random", return_value=1.0):
+            return await get_dynamic_template("Explain TCP", **kwargs)
+
+    # Admin hosts: the "free" tag from model_metadata decides.
+    tmpl = await build(10.0)
+    assert tmpl["experts"]["general"]["models"][0]["model"] == "small"
+    tmpl = await build(0.0)
+    assert tmpl["experts"]["general"]["models"][0]["model"] == "giant"
+
+    # Own connections: only their own flag counts.
+    tmpl = await build(10.0, user_connections=conns, user_conns_only=True)
+    assert tmpl["experts"]["general"]["models"][0]["model"] == "chat-8b"
