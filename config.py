@@ -577,6 +577,10 @@ _EXTERNAL_ENDPOINT_PATTERNS: list[str] = [
 _ENDPOINT_RETRY_COUNT  = int(os.getenv("ENDPOINT_RETRY_COUNT",  "3"))
 _ENDPOINT_RETRY_DELAY  = float(os.getenv("ENDPOINT_RETRY_DELAY", "2.0"))
 _ENDPOINT_DEGRADED_TTL = int(os.getenv("ENDPOINT_DEGRADED_TTL", "300"))
+# Seconds the dynamic router skips a model after its provider rejected an expert
+# call: 401/402/403/404 (key, credits, model missing) and 429 (rate limit). 0 disables.
+MODEL_UNAVAILABLE_TTL_S = int(os.getenv("MODEL_UNAVAILABLE_TTL_S", "21600"))
+MODEL_RATE_LIMIT_TTL_S  = int(os.getenv("MODEL_RATE_LIMIT_TTL_S", "600"))
 
 # =============================================================================
 # Thompson sampling

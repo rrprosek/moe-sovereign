@@ -29,7 +29,7 @@ from config import (
 from context_budget import get_model_context_window as _static_ctx
 from context_budget import adaptive_context_window, resolve_requested_ctx
 from metrics import PROM_THOMPSON
-from services import routing_patterns
+from services import model_availability, routing_patterns
 from services.routing import _server_info, _is_endpoint_error
 from services.tracking import _get_node_latency_stats, _get_premature_stop_rate
 from typing import Dict, List, Optional, Sequence, TYPE_CHECKING
@@ -563,6 +563,7 @@ async def _invoke_llm_with_fallback(
     audit_context: Optional[dict] = None,
     audit_stage: str = "",
     model: str = "",
+    availability_id: str = "",
 ) -> tuple:
     """Invoke primary_llm; on auth/quota error or empty response, retry with fallback node.
 
@@ -570,11 +571,19 @@ async def _invoke_llm_with_fallback(
     1. Exception (401, 429, connection error) — caught in except block.
     2. Silent empty body (HTTP 200 with no content) — detected after ainvoke returns.
 
+    When the primary is given up after a provider rejection, ``availability_id``
+    (see services.model_availability) is reported so the dynamic router skips
+    the model for a while. Errors of the fallback models are never reported.
+
     Returns (result, used_fallback: bool).
     """
     from config import _ENDPOINT_RETRY_COUNT, _ENDPOINT_RETRY_DELAY
 
     _on_external = _is_external_endpoint_url(primary_url)
+
+    async def _report_primary_failure(exc: Exception) -> None:
+        if availability_id:
+            await model_availability.mark_failed(availability_id, exc)
 
     async def _try_fallback_node(reason: str, model: str = "") -> tuple:
         """Try the configured fallback node model. Returns (res, True) on success."""
@@ -697,6 +706,7 @@ async def _invoke_llm_with_fallback(
                     # Do NOT mark endpoint as degraded — it's temporarily rate-limited, not broken.
                     if _attempt < _ENDPOINT_RETRY_COUNT - 1:
                         continue
+                    await _report_primary_failure(e)
                     return await _try_fallback_chain(f"429 rate-limit persisted after {_ENDPOINT_RETRY_COUNT} retries")
                 if _attempt < _ENDPOINT_RETRY_COUNT - 1:
                     logger.debug("⏳ %s: External endpoint error, retry %d/%d in %.0fs: %s",
@@ -708,10 +718,14 @@ async def _invoke_llm_with_fallback(
                     )
                     continue
                 # Exhausted retries → fallback
+                await _report_primary_failure(e)
                 return await _try_fallback_chain(f"External endpoint error after {_ENDPOINT_RETRY_COUNT} retries: {str(e)[:60]}")
+            await _report_primary_failure(e)
             raise  # non-retriable error — propagate immediately
 
     # Should not reach here but handle defensively
+    if _last_exc is not None:
+        await _report_primary_failure(_last_exc)
     if _on_external and _last_exc:
         return await _try_fallback_chain(f"Primary endpoint exhausted: {str(_last_exc)[:60]}")
     raise _last_exc

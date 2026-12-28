@@ -302,6 +302,19 @@ async def expert_worker(state_: AgentState):
             api_type   = selected.get("api_type", "ollama")
             semaphore  = _endpoint_semaphores.get(endpoint, asyncio.Semaphore(1))
 
+        # Provider rejections are remembered per model@endpoint so the dynamic
+        # router skips the model; user connections only for their owner.
+        # LiteLLM picks the real endpoint itself, so its errors are not attributed.
+        from services.model_availability import availability_id as _availability_key
+        if model_cfg.get("_user_conn_url"):
+            _availability_id = _availability_key(
+                model_name, endpoint, owner=str(state_.get("user_id") or "anon"),
+            )
+        elif LITELLM_URL:
+            _availability_id = ""
+        else:
+            _availability_id = _availability_key(model_name, endpoint)
+
         # Sovereignty guard: local_only requests must never reach a non-local
         # endpoint, regardless of which branch above resolved `url` (static
         # template category, dynamically materialized expert, or a
@@ -743,6 +756,7 @@ async def expert_worker(state_: AgentState):
                 messages = _patched
             from metrics import PROM_TOKENS
             _expert_call_t0 = time.monotonic()
+            _failure_reported = False
             try:
                 _primary_url = url.rstrip("/")
                 # Ollama native /api/chat: the only path that reliably passes options.num_ctx.
@@ -903,6 +917,8 @@ async def expert_worker(state_: AgentState):
                     _used_fallback = False
                 else:
                     llm = ChatOpenAI(**_llm_kwargs)
+                    # Reports only the primary's rejection, not a fallback's error.
+                    _failure_reported = True
                     res, _used_fallback = await _invoke_llm_with_fallback(
                         llm, _primary_url, messages,
                         timeout=_expert_node_timeout,
@@ -910,6 +926,7 @@ async def expert_worker(state_: AgentState):
                         audit_context=state_,
                         audit_stage="expert",
                         model=model_name,
+                        availability_id=_availability_id,
                     )
                 # Interactive-pipeline latency was never recorded before —
                 # only the Agent Tool Path (services/pipeline/chat.py) fed
@@ -1007,6 +1024,9 @@ async def expert_worker(state_: AgentState):
                     return {"res": f"[{model_name} ERROR]: VRAM/HTTP", "model_cat": None}
                 PROM_EXPERT_FAILURES.labels(model=model_name, reason="error").inc()
                 logger.error(f"❌ Expert {model_name}: {e}")
+                if not _failure_reported:
+                    from services.model_availability import mark_failed as _mark_model_failed
+                    await _mark_model_failed(_availability_id, e)
                 await _report(f"❌ Expert {model_name}: error")
                 await _record_stage(state_.get("response_id", ""), "expert", "error", model_name)
                 return {"res": f"[{model_name} ERROR]: {e}", "model_cat": None}
