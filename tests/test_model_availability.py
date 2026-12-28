@@ -119,6 +119,13 @@ async def test_rate_limit_blocks_only_after_the_retries_are_used_up(redis, monke
     assert await ma.unavailable(["user:u1:cloud-model@own-cloud"]) == {"user:u1:cloud-model@own-cloud"}
 
 
+@pytest.mark.asyncio
+async def test_persistent_rejection_goes_to_the_fallback_without_retries(redis, monkeypatch):
+    calls = _patch_invoke(monkeypatch, [_HTTPError(402)] * 3)
+    res, used_fallback = await _invoke()
+    assert (res.content, used_fallback) == ("fallback answer", True)
+    assert calls["primary"] == 1
+
 
 def _expert_state():
     return {

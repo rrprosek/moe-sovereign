@@ -708,6 +708,13 @@ async def _invoke_llm_with_fallback(
                         continue
                     await _report_primary_failure(e)
                     return await _try_fallback_chain(f"429 rate-limit persisted after {_ENDPOINT_RETRY_COUNT} retries")
+                # No credits, key not allowed or model gone: a retry seconds later
+                # gets the same answer, so go straight to the fallback.
+                if model_availability.is_persistent_rejection(e):
+                    await _report_primary_failure(e)
+                    return await _try_fallback_chain(
+                        f"Provider rejected the call (HTTP {model_availability.http_status(e)})"
+                    )
                 if _attempt < _ENDPOINT_RETRY_COUNT - 1:
                     logger.debug("⏳ %s: External endpoint error, retry %d/%d in %.0fs: %s",
                                  label, _attempt + 1, _ENDPOINT_RETRY_COUNT, _ENDPOINT_RETRY_DELAY, str(e)[:60])
