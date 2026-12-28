@@ -44,7 +44,8 @@ from psycopg.rows import dict_row
 
 from config import (
     AGENT_CACHE_L0_TTL, AGENT_CACHE_MAX_LOOKUP_MS, AGENT_CACHE_MIN_CONF,
-    AGENT_CACHE_TTL_DAYS, AGENT_INGEST_JUDGE, CACHE_MIN_RESPONSE_LEN, GRAPH_INGEST_MIN_RESPONSE_LEN,
+    AGENT_CACHE_TTL_DAYS, AGENT_INGEST_JUDGE, AGENT_INGEST_JUDGE_MAX_INFLIGHT,
+    CACHE_MIN_RESPONSE_LEN, GRAPH_INGEST_MIN_RESPONSE_LEN,
     JUDGE_MODEL, KAFKA_TOPIC_INGEST, KNOWLEDGE_BYPASS_THRESHOLD,
     MOE_USERDB_URL, POSTGRES_CHECKPOINT_URL,
 )
@@ -1133,11 +1134,36 @@ async def agent_writeback(
     PROM_AGENT_WRITEBACK.labels(path=path_label, result="written").inc()
 
     if AGENT_INGEST_JUDGE and cacheable and promote:
-        asyncio.create_task(
-            _agent_judge_promote(query, answer, doc_id, metadata, scope, redis_client, collection,
-                                  user_id=user_id, api_key_id=api_key_id, evidence=evidence)
-        )
+        if _claim_agent_judge_slot():
+            judge_task = asyncio.create_task(
+                _agent_judge_promote(query, answer, doc_id, metadata, scope, redis_client, collection,
+                                      user_id=user_id, api_key_id=api_key_id, evidence=evidence)
+            )
+            judge_task.add_done_callback(_release_agent_judge_slot)
+        else:
+            PROM_AGENT_INGEST.labels(stage="judge", result="skipped_busy").inc()
+            logger.info("agent_writeback: judge busy (%d scoring call(s) running); entry stays unpromoted",
+                        _agent_judge_inflight)
     return None
+
+
+# Every agent answer used to start its own judge call. On a judge node with a single slot those
+# calls queued up faster than they finished and delayed interactive planner/judge calls by minutes.
+# The count is per process: each API worker may run AGENT_INGEST_JUDGE_MAX_INFLIGHT scorings.
+_agent_judge_inflight = 0
+
+
+def _claim_agent_judge_slot() -> bool:
+    global _agent_judge_inflight
+    if 0 < AGENT_INGEST_JUDGE_MAX_INFLIGHT <= _agent_judge_inflight:
+        return False
+    _agent_judge_inflight += 1
+    return True
+
+
+def _release_agent_judge_slot(_task=None) -> None:
+    global _agent_judge_inflight
+    _agent_judge_inflight = max(0, _agent_judge_inflight - 1)
 
 
 def _judge_prompt(query: str, answer: str, evidence: str) -> str:

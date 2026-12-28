@@ -490,6 +490,9 @@ ENTITY_INDEX_SYNC_SECONDS = int(os.getenv("ENTITY_INDEX_SYNC_SECONDS", "300"))
 QUESTION_CACHE_ENABLED      = os.getenv("QUESTION_CACHE_ENABLED", "true").lower() in ("1", "true", "yes")
 QUESTION_CACHE_MAX_DISTANCE = float(os.getenv("QUESTION_CACHE_MAX_DISTANCE", "0.30"))
 AGENT_INGEST_JUDGE        = os.getenv("AGENT_INGEST_JUDGE", "true").lower() in ("1", "true", "yes")
+# Background judge scorings that may wait on the judge node at once, per API worker. Further
+# answers stay unpromoted instead of queueing ahead of interactive planner/judge calls; 0 = no limit.
+AGENT_INGEST_JUDGE_MAX_INFLIGHT = int(os.getenv("AGENT_INGEST_JUDGE_MAX_INFLIGHT", "1"))
 
 # =============================================================================
 # Timeouts & LLM call limits

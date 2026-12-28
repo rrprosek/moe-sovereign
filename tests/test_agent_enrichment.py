@@ -498,6 +498,86 @@ class TestAgentWriteback:
         assert reg_kwargs["moe_mode"] == "agent_judge_promote"
         mock_dereg.assert_called_once_with(reg_kwargs["chat_id"])
 
+    @pytest.mark.asyncio
+    async def test_judge_skipped_while_previous_scoring_still_waits_on_the_judge(self):
+        """Every agent answer used to queue its own judge call; with one judge slot those
+        calls backed up and delayed interactive planner calls by minutes (2026-12-25)."""
+        collection = MagicMock()
+        release = asyncio.Event()
+        calls = []
+        judge_result = MagicMock()
+        judge_result.content = "SELF_RATING: 5"
+
+        async def slow_judge(prompt):
+            calls.append(prompt)
+            await release.wait()
+            return judge_result
+
+        async def write(query):
+            await agent_writeback(
+                query, "x" * 200, "scope1", "user:u1", "u1", "model-a", "sess1",
+                None, collection,
+            )
+            await asyncio.sleep(0.01)
+
+        with patch("services.agent_enrichment._kafka_publish", new=AsyncMock()), \
+             patch("services.agent_enrichment.AGENT_INGEST_JUDGE", True), \
+             patch("services.agent_enrichment.AGENT_INGEST_JUDGE_MAX_INFLIGHT", 1), \
+             patch("services.agent_enrichment._register_active_request", new=AsyncMock()), \
+             patch("services.agent_enrichment._deregister_active_request", new=AsyncMock()), \
+             patch("services.inference.ainvoke_judge_llm", new=slow_judge):
+            await write("first question?")
+            await write("second question?")
+            assert len(calls) == 1
+            release.set()
+            await asyncio.sleep(0.05)
+            await write("third question?")
+            await asyncio.sleep(0.05)
+
+        assert len(calls) == 2
+        assert "second question?" not in "".join(calls)
+        assert _ae._agent_judge_inflight == 0
+
+    @pytest.mark.asyncio
+    async def test_judge_limit_zero_scores_every_answer(self):
+        release = asyncio.Event()
+        calls = []
+        judge_result = MagicMock()
+        judge_result.content = "SELF_RATING: 3"
+
+        async def slow_judge(prompt):
+            calls.append(prompt)
+            await release.wait()
+            return judge_result
+
+        with patch("services.agent_enrichment._kafka_publish", new=AsyncMock()), \
+             patch("services.agent_enrichment.AGENT_INGEST_JUDGE", True), \
+             patch("services.agent_enrichment.AGENT_INGEST_JUDGE_MAX_INFLIGHT", 0), \
+             patch("services.agent_enrichment._register_active_request", new=AsyncMock()), \
+             patch("services.agent_enrichment._deregister_active_request", new=AsyncMock()), \
+             patch("services.inference.ainvoke_judge_llm", new=slow_judge):
+            for query in ("first question?", "second question?"):
+                await agent_writeback(query, "x" * 200, "scope1", "user:u1", "u1", "model-a", "sess1",
+                                      None, MagicMock())
+            await asyncio.sleep(0.01)
+            assert len(calls) == 2
+            release.set()
+            await asyncio.sleep(0.05)
+        assert _ae._agent_judge_inflight == 0
+
+    @pytest.mark.asyncio
+    async def test_failed_judge_call_frees_its_slot(self):
+        with patch("services.agent_enrichment._kafka_publish", new=AsyncMock()), \
+             patch("services.agent_enrichment.AGENT_INGEST_JUDGE", True), \
+             patch("services.agent_enrichment.AGENT_INGEST_JUDGE_MAX_INFLIGHT", 1), \
+             patch("services.agent_enrichment._register_active_request", new=AsyncMock()), \
+             patch("services.agent_enrichment._deregister_active_request", new=AsyncMock()), \
+             patch("services.inference.ainvoke_judge_llm", new=AsyncMock(side_effect=Exception("llm down"))):
+            await agent_writeback("what is X?", "x" * 200, "scope1", "user:u1", "u1", "model-a", "sess1",
+                                  None, MagicMock())
+            await asyncio.sleep(0.05)
+        assert _ae._agent_judge_inflight == 0
+
 
 # ── agent_graph_context ────────────────────────────────────────────────────────
 
