@@ -595,21 +595,31 @@ async def _score_and_allocate_model(category: str, models: list[dict], model_met
     # Causal Intervention Roll (5% rate)
     if len(scored_models) > 1 and random.random() < 0.05:
         default_model = scored_models[0]["model_id"]
-        # pick a random runner-up model
-        runner_up_idx = random.randint(1, len(scored_models) - 1)
-        intervened_model = scored_models[runner_up_idx]["model_id"]
-        
-        # swap them
-        scored_models[0], scored_models[runner_up_idx] = scored_models[runner_up_idx], scored_models[0]
-        
-        if interventions is not None:
-            interventions.append({
-                "is_intervention": True,
-                "expert": category,
-                "intervened": intervened_model,
-                "default": default_model
-            })
-            
+        if DYNAMIC_FREE_MODEL_BONUS > 0:
+            # With the cost preference on, never swap a free winner for a paid model (or back)
+            same_cost = [
+                i for i in range(1, len(scored_models))
+                if scored_models[i]["is_free"] == scored_models[0]["is_free"]
+            ]
+            runner_up_idx = random.choice(same_cost) if same_cost else None
+        else:
+            # pick a random runner-up model
+            runner_up_idx = random.randint(1, len(scored_models) - 1)
+
+        if runner_up_idx is not None:
+            intervened_model = scored_models[runner_up_idx]["model_id"]
+
+            # swap them
+            scored_models[0], scored_models[runner_up_idx] = scored_models[runner_up_idx], scored_models[0]
+
+            if interventions is not None:
+                interventions.append({
+                    "is_intervention": True,
+                    "expert": category,
+                    "intervened": intervened_model,
+                    "default": default_model
+                })
+
 
     return scored_models
 

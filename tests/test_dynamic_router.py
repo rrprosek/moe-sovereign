@@ -653,6 +653,25 @@ async def test_free_model_bonus_off_keeps_cost_neutral_scoring():
 
 
 @pytest.mark.asyncio
+async def test_free_model_bonus_puts_free_and_local_models_first():
+    from services import dynamic_router as dr
+
+    with patch.object(dr, "DYNAMIC_FREE_MODEL_BONUS", 10.0), \
+         patch("services.dynamic_router._get_thompson_score", AsyncMock(return_value=0.5)), \
+         patch("random.random", return_value=0.01), \
+         patch("random.randint", return_value=2):
+        allocated = await _score_and_allocate_model(
+            "general", [_PAID_GIANT, _EMBED_FREE, _FREE_CLOUD, _LOCAL_MID], _COST_METADATA,
+            local_only=False, interventions=[],
+        )
+    ids = [m["model_id"] for m in allocated]
+    # Free models first; the 5 % causal swap stays among the free models.
+    assert set(ids[:2]) == {"mid:free@paid-cloud", "mid:35b@LAN-GPU"}
+    assert ids[2:] == ["giant@paid-cloud", "embed:free@paid-cloud"]
+    assert [m["is_free"] for m in allocated] == [True, True, False, False]
+
+
+@pytest.mark.asyncio
 async def test_free_model_bonus_trusts_only_the_own_connection_flag():
     from services import dynamic_router as dr
 
