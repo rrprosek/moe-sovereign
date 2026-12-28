@@ -73,7 +73,7 @@ from config import (
     _GRAPH_COMPRESS_THRESHOLD_FACTOR, _GRAPH_COMPRESS_LLM_MODEL, _GRAPH_COMPRESS_LLM_TIMEOUT,
     CC_CONTEXT_INDEX_ENABLED,
     AGENT_GRAPHRAG_MAX_CHARS, AGENT_GRAPHRAG_TIMEOUT_S,
-    TRIVIAL_FAST_PATH_ENABLED,
+    TRIVIAL_FAST_PATH_ENABLED, TRIVIAL_FAST_PATH_CATEGORY, EXPERTS,
     MOE_AUTO_DELIBERATION_ACTIVATION,
     ROUTING_PATTERN_PRIOR_ENABLED,
 )
@@ -137,7 +137,10 @@ from services.inference import (
     _select_node as _select_node_svc,
 )
 from services.skills import _build_skill_catalog, _resolve_skill_secure, _detect_file_skill
-from services.trivial_fast_path import is_moe_auto_preflight_eligible
+from services.trivial_fast_path import (
+    has_moe_auto_preflight_expert,
+    is_moe_auto_preflight_eligible,
+)
 from services.pipeline.contracts import detect_required_precision_intents
 from services.deliberation.contracts import DeliberationPolicyError
 
@@ -1980,6 +1983,18 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
             tools=request.tools,
             files=request.files,
         )
+        if _moe_auto_trivial_preflight and not has_moe_auto_preflight_expert(
+            EXPERTS,
+            TRIVIAL_FAST_PATH_CATEGORY,
+            user_conns_only="moe-auto:user-conns-only" in user_perms.get("moe_mode", []),
+            free_only=_free_only,
+            local_only=local_only,
+        ):
+            logger.info(
+                "? moe-auto trivial preflight not applicable: the global catalog "
+                "has no expert within this key's scope"
+            )
+            _moe_auto_trivial_preflight = False
         if _moe_auto_trivial_preflight:
             logger.info(
                 "⚡ moe-auto trivial preflight: dynamic template compilation skipped"

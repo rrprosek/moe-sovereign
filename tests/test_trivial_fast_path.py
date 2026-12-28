@@ -5,7 +5,10 @@ from pathlib import Path
 import pytest
 
 from graph.planner import _trivial_fast_path_eligible
-from services.trivial_fast_path import is_moe_auto_preflight_eligible
+from services.trivial_fast_path import (
+    has_moe_auto_preflight_expert,
+    is_moe_auto_preflight_eligible,
+)
 
 
 @pytest.mark.parametrize(
@@ -107,6 +110,26 @@ def test_moe_auto_preflight_keeps_contextual_requests_on_full_path(extra):
     )
 
 
+_GENERAL = [{"model": "gemma3:12b", "endpoint": "gpu-1"}]
+
+
+@pytest.mark.parametrize(
+    ("catalog", "scope", "expected"),
+    [
+        pytest.param({"general": _GENERAL}, {}, True, id="global-general"),
+        pytest.param({"code": _GENERAL}, {}, True, id="first-category-fallback"),
+        pytest.param({}, {}, False, id="template-only-install"),
+        pytest.param({"general": [{**_GENERAL[0], "enabled": False}]}, {}, False, id="disabled"),
+        pytest.param({"general": []}, {}, False, id="empty-category"),
+        pytest.param({"general": _GENERAL}, {"user_conns_only": True}, False, id="user-conns-only"),
+        pytest.param({"general": _GENERAL}, {"free_only": True}, False, id="free-only"),
+        pytest.param({"general": _GENERAL}, {"local_only": True}, False, id="local-only"),
+    ],
+)
+def test_moe_auto_preflight_only_uses_the_catalog_within_the_key_scope(catalog, scope, expected):
+    assert has_moe_auto_preflight_expert(catalog, "general", **scope) is expected
+
+
 def test_chat_pipeline_consumes_preflight_before_dynamic_and_template_resolution():
     source = (
         Path(__file__).parents[1] / "services" / "pipeline" / "chat.py"
@@ -116,6 +139,7 @@ def test_chat_pipeline_consumes_preflight_before_dynamic_and_template_resolution
     template_resolution = source.index("if _moe_auto_trivial_preflight:", dynamic)
     assert preflight < dynamic < template_resolution
     assert "and not _moe_auto_trivial_preflight" in source[preflight:dynamic]
+    assert "not has_moe_auto_preflight_expert(" in source[preflight:dynamic]
     assert "user_experts = {}" in source[template_resolution:]
 
 
@@ -148,3 +172,4 @@ def test_merger_does_not_rejudge_short_trivial_direct_answer():
     assert '"verified_single_expert"' in source[response_gate:]
     assert "_enforce_direct_response(" in source[response_gate:]
     assert "**_trust_state" in source[response_gate:]
+

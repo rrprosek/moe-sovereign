@@ -85,6 +85,43 @@ def is_trivial_fast_path_eligible(
     return not any(pattern.search(query) for pattern in blocked_patterns)
 
 
+def _has_enabled_model(models: Any) -> bool:
+    return any(
+        isinstance(expert, Mapping)
+        and expert.get("enabled", True)
+        and expert.get("model")
+        for expert in (models or [])
+    )
+
+
+def fast_path_category(experts: Mapping[str, Any], preferred: str) -> str:
+    """Category the planner-free plan uses: ``preferred`` or the first one offered."""
+    return preferred if preferred in experts else next(iter(experts), "general")
+
+
+def has_moe_auto_preflight_expert(
+    global_experts: Mapping[str, Any],
+    preferred_category: str,
+    *,
+    user_conns_only: bool = False,
+    free_only: bool = False,
+    local_only: bool = False,
+) -> bool:
+    """Return whether the ``moe-auto`` preflight may use the global catalog.
+
+    The preflight replaces the dynamic template with the global
+    ``EXPERT_MODELS`` catalog, which knows nothing about a key's routing
+    scope. Keys limited to their own connections, to free models or to local
+    endpoints therefore keep the scope-aware dynamic router; so do
+    installations whose catalog is empty (templates only). The planner can
+    still skip its call for them via the template fast path.
+    """
+    if user_conns_only or free_only or local_only:
+        return False
+    category = fast_path_category(global_experts, preferred_category)
+    return _has_enabled_model(global_experts.get(category))
+
+
 def is_moe_auto_preflight_eligible(
     query: str,
     complexity: str,
