@@ -690,7 +690,7 @@ async def test_free_model_bonus_trusts_only_the_own_connection_flag():
 
 
 @pytest.mark.asyncio
-async def test_free_model_bonus_reaches_template_experts():
+async def test_free_model_bonus_reaches_template_experts_and_roles():
     from services import dynamic_router as dr
 
     cluster = [{"model_id": "giant@OPS-CLOUD", "model_name": "giant", "endpoint": "OPS-CLOUD",
@@ -725,6 +725,9 @@ async def test_free_model_bonus_reaches_template_experts():
     tmpl = await build(0.0)
     assert tmpl["experts"]["general"]["models"][0]["model"] == "giant"
 
-    # Own connections: only their own flag counts.
+    # Own connections: only their own flag counts, for experts and roles.
     tmpl = await build(10.0, user_connections=conns, user_conns_only=True)
     assert tmpl["experts"]["general"]["models"][0]["model"] == "chat-8b"
+    assert tmpl["planner_model"] == tmpl["judge_model"] == "chat-8b@own-cloud"
+    tmpl = await build(0.0, user_connections=conns, user_conns_only=True)
+    assert tmpl["planner_model"] == tmpl["judge_model"] == "chat-120b@own-cloud"

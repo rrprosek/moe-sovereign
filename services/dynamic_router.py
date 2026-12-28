@@ -1251,17 +1251,20 @@ def _select_user_conn_role_model(meta_choices: list, model_metadata: dict) -> Op
 
     The operator pin (PLANNER_MODEL/JUDGE_MODEL) lives on a global endpoint
     such a key must not use. Pick from the key's own connections instead:
-    chat models first, then planning-capable and larger models.
+    chat models first, then (with DYNAMIC_FREE_MODEL_BONUS > 0) free models,
+    then planning-capable and larger models.
     """
     if not meta_choices:
         return None
 
     def _rank(choice):
         m, size, family = choice
-        strengths = model_metadata.get(m["model_id"], {}).get("strengths") or []
+        meta = model_metadata.get(m["model_id"], {})
+        strengths = meta.get("strengths") or []
         chat = not any(str(s).lower() in _NON_CHAT_STRENGTHS for s in strengths)
+        free = DYNAMIC_FREE_MODEL_BONUS > 0 and _is_free_candidate(m, meta)
         capable = size >= 30.0 or family in ("qwen", "llama", "deepseek")
-        return (chat, capable, size)
+        return (chat, free, capable, size)
 
     return max(meta_choices, key=_rank)[0]["model_id"]
 
