@@ -18,6 +18,7 @@ COPY debate_analysis_policy.py .
 COPY backup_retention.py .
 COPY endpoint_monitor.py .
 COPY model_pricing.py .
+COPY model_blocks.py .
 COPY mcp_model_client.py .
 COPY templates/ templates/
 COPY static/ static/

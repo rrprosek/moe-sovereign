@@ -38,6 +38,7 @@ from deliberation_policy import (
     validate_deliberation_policy as _validate_deliberation_policy,
 )
 from backup_retention import enforce_backup_retention
+from model_blocks import clear_connection_blocks as _clear_connection_blocks
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -8572,7 +8573,23 @@ async def user_api_update_connection(
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found")
     await db.sync_user_to_redis(user_id)
+    await _lift_model_blocks(user_id, existing["name"])
     return {"ok": True, "connection": {k: v for k, v in conn.items() if k != "api_key_enc"}}
+
+
+async def _lift_model_blocks(user_id: str, conn_name: str) -> None:
+    """Let moe-auto retry models the provider rejected before the user fixed the connection."""
+    r = await db._get_redis()
+    if r is None:
+        return
+    try:
+        cleared = await _clear_connection_blocks(r, user_id, conn_name)
+        if cleared:
+            logger.info("Connection %s: lifted %d provider block(s) for user %s", conn_name, cleared, user_id)
+    except Exception as exc:
+        logger.debug("Connection %s: cannot lift provider blocks: %s", conn_name, exc)
+    finally:
+        await r.aclose()
 
 
 @app.delete("/user/api/connections/{conn_id}")
@@ -8832,7 +8849,10 @@ async def user_api_test_connection(conn_id: str, user_id: str = Depends(require_
     conn = await db.get_user_connection(conn_id, user_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found")
-    return await _probe_connection(conn)
+    result = await _probe_connection(conn)
+    if result.get("ok"):
+        await _lift_model_blocks(user_id, conn["name"])
+    return result
 
 
 @app.post("/user/api/connections/{conn_id}/refresh-models")
@@ -8852,6 +8872,7 @@ async def user_api_refresh_connection_models(
     if result["ok"]:
         await _store_refreshed_models(conn, result["models"])
         await db.sync_user_to_redis(user_id)
+        await _lift_model_blocks(user_id, conn["name"])
     return result
 
 

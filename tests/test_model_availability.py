@@ -1,3 +1,4 @@
+import fnmatch
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -6,6 +7,7 @@ import pytest
 import config
 import state
 import services.inference as inference
+from admin_ui.model_blocks import clear_connection_blocks
 from services import model_availability as ma
 
 
@@ -18,6 +20,17 @@ class _FakeRedis:
 
     async def mget(self, keys):
         return [self.data.get(k, (None,))[0] for k in keys]
+
+    async def get(self, key):
+        return self.data.get(key, (None,))[0]
+
+    async def delete(self, key):
+        self.data.pop(key, None)
+
+    async def scan_iter(self, match):
+        for key in list(self.data):
+            if fnmatch.fnmatchcase(key, match):
+                yield key
 
 
 class _HTTPError(Exception):
@@ -55,6 +68,21 @@ async def test_mark_failed_blocks_only_rejections_and_honours_zero_ttl(redis, mo
     assert await ma.mark_failed("x@ep", _HTTPError(429)) == 0
     assert await ma.unavailable(["x@ep"]) == set()
 
+
+
+@pytest.mark.asyncio
+async def test_admin_clears_only_rejections_of_that_users_connection(redis):
+    blocks = {
+        ("a", "u1", "work", 402), ("b", "u1", "work", 404),
+        ("c", "u1", "work", 429), ("a", "u1", "home", 402), ("a", "u2", "work", 402),
+    }
+    for model, owner, conn, status in blocks:
+        await ma.mark_failed(ma.availability_id(model, conn, owner=owner), _HTTPError(status))
+    await ma.mark_failed(ma.availability_id("a", "work"), _HTTPError(402))
+
+    assert await clear_connection_blocks(redis, "u1", "work") == 2
+    left = {ma.availability_id(m, c, owner=o) for m, o, c, _ in blocks} | {"a@work"}
+    assert await ma.unavailable(sorted(left)) == left - {"user:u1:a@work", "user:u1:b@work"}
 
 def _patch_invoke(monkeypatch, primary_errors, fallback_error=None):
     """Primary raises the given errors in turn (None = answer); fallback answers or raises."""
