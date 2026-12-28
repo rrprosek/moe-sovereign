@@ -43,8 +43,14 @@ EXACT_OPERATION_PATTERN = re.compile(
 def is_trivial_fast_path_eligible(
     request_state: Mapping[str, Any],
     complexity: str,
+    fast_path_category: str | None = None,
 ) -> bool:
-    """Return whether a request can safely bypass planning/template compilation."""
+    """Return whether a request can safely bypass planning/template compilation.
+
+    ``fast_path_category`` admits a ``moe-auto`` template: for a context-free
+    one-shot prompt the planner would only pick the template's expert of this
+    category, so the planner call can be skipped when one is enabled.
+    """
     # ``moe-auto`` enters the graph as mode "auto".  Once its API preflight
     # deliberately skipped dynamic template compilation, that mode is the same
     # context-free execution contract as "default".  All specialized modes
@@ -63,9 +69,15 @@ def is_trivial_fast_path_eligible(
             "attachments",
             "system_prompt",
             "tools",
-            "user_experts",
             "agentic_iteration",
         )
+    ):
+        return False
+    template_experts = request_state.get("user_experts")
+    if template_experts and not (
+        request_state.get("mode") == "auto"
+        and fast_path_category
+        and _has_enabled_model(template_experts.get(fast_path_category))
     ):
         return False
     query = (request_state.get("input") or "").strip()

@@ -72,6 +72,7 @@ from services.squad.prompts import PLANNER_SQUAD_ADDENDUM
 from services.skills import _build_skill_catalog
 from services.trivial_fast_path import (
     MATH_SIGNAL_PATTERN as _MATH_TEMP_PATTERN,
+    fast_path_category as _fast_path_category,
     is_trivial_fast_path_eligible as _trivial_fast_path_eligible,
 )
 from prompts import (
@@ -622,14 +623,12 @@ async def planner_node(state_: AgentState):
     # downstream graph would still execute GraphRAG/thinking despite this gate.
     if (
         TRIVIAL_FAST_PATH_ENABLED
-        and _trivial_fast_path_eligible(state_, _complexity)
+        and _trivial_fast_path_eligible(state_, _complexity, TRIVIAL_FAST_PATH_CATEGORY)
         and not state_.get("direct_expert")
         and not _is_agentic_replan
     ):
-        _ft_cat = (
-            TRIVIAL_FAST_PATH_CATEGORY
-            if TRIVIAL_FAST_PATH_CATEGORY in EXPERTS
-            else next(iter(EXPERTS), "general")
+        _ft_cat = _fast_path_category(
+            state_.get("user_experts") or EXPERTS, TRIVIAL_FAST_PATH_CATEGORY,
         )
         _fast_plan = [{"task": state_["input"], "category": _ft_cat}]
         _fast_plan, _fast_events = _prepare_handoff_plan(_fast_plan)

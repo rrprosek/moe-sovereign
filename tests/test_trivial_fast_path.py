@@ -173,3 +173,26 @@ def test_merger_does_not_rejudge_short_trivial_direct_answer():
     assert "_enforce_direct_response(" in source[response_gate:]
     assert "**_trust_state" in source[response_gate:]
 
+
+_TEMPLATE = {"general": [{"model": "kimi-k3", "endpoint": "ollama-cloud"}]}
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        pytest.param({"mode": "auto", "user_experts": _TEMPLATE}, True, id="moe-auto-template"),
+        pytest.param({"mode": "default", "user_experts": _TEMPLATE}, False, id="explicit-template"),
+        pytest.param(
+            {"mode": "auto", "user_experts": {"code": _TEMPLATE["general"]}}, False,
+            id="no-general-expert",
+        ),
+        pytest.param(
+            {"mode": "auto", "user_experts": {"general": [{"model": "m", "enabled": False}]}},
+            False, id="general-disabled",
+        ),
+    ],
+)
+def test_moe_auto_template_needs_enabled_fast_path_expert(extra, expected):
+    state = {"input": "TEST OK", **extra}
+    assert _trivial_fast_path_eligible(state, "trivial", "general") is expected
+
