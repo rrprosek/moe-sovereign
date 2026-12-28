@@ -722,6 +722,7 @@ async def _anthropic_tool_handler(
     user_id: str = "anon",
     api_key_id: str = "",
     session_id: str | None = None,
+    local_only: bool = False,
 ):
     """Forwards tool-capable requests to an inference server and converts formats.
 
@@ -1987,6 +1988,7 @@ async def _anthropic_tool_handler(
                     user_id, effective_model, session_id or "",
                     state.redis_client, state.agent_cache_collection,
                     path="anthropic", api_key_id=api_key_id, evidence=_agent_turn.evidence,
+                    local_only=local_only,
                 ))
 
         _llm_t0 = time.monotonic()
@@ -2236,6 +2238,7 @@ async def _anthropic_tool_handler(
                     user_id, effective_model, session_id or "",
                     state.redis_client, state.agent_cache_collection,
                     path="anthropic", api_key_id=api_key_id, evidence=_agent_turn.evidence,
+                    local_only=local_only,
                 ))
 
         _llm_t0 = time.monotonic()
@@ -2596,6 +2599,7 @@ async def _anthropic_tool_handler(
                 user_id, effective_model, session_id or "",
                 state.redis_client, state.agent_cache_collection,
                 path="anthropic", api_key_id=api_key_id, evidence=_agent_turn.evidence,
+                    local_only=local_only,
             ))
 
     if not do_stream:
@@ -3399,6 +3403,7 @@ async def anthropic_messages(request: Request):
         elif session.mode == "native" or tools or has_tool_results or _fp_reason:
             _result = await _anthropic_tool_handler(
                 body, chat_id, session, _user_id, _api_key_id, session_id,
+                local_only=_local_only,
             )
         # Mode 2: MoE Reasoning — reasoning expert with <think> parsing and thinking blocks
         elif session.mode == "moe_reasoning":

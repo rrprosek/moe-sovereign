@@ -40,12 +40,15 @@ class NativeWriteback:
         self.evidence = collect_evidence(items)
         self._text: list[str] = []
         self._tools = self._complete = False
+        self.local_only = False
 
     @classmethod
-    def for_request(cls, body: dict, api: str, user_id: str) -> "NativeWriteback | None":
+    def for_request(cls, body: dict, api: str, user_id: str, *,
+                    local_only: bool = False) -> "NativeWriteback | None":
         if not NATIVE_ENRICHED_WRITEBACK or body.get("no_cache") or not user_id or user_id == "anon":
             return None
         collector = cls(body, api, user_id)
+        collector.local_only = local_only
         return collector if collector.query else None
 
     def feed_event(self, event: dict) -> None:
@@ -105,7 +108,7 @@ class NativeWriteback:
                     self.query, answer, self.scope, f"user:{self.user_id}", self.user_id, model, session_id,
                     state.redis_client, state.agent_cache_collection,
                     path="anthropic" if self.api == "anthropic" else "openai", api_key_id=api_key_id,
-                    evidence=self.evidence, origin=origin, promote=promote)
+                    evidence=self.evidence, origin=origin, promote=promote, local_only=self.local_only)
             finally:
                 await _record_stage(chat_id, "agent_writeback", "done")
 

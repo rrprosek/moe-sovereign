@@ -578,6 +578,23 @@ class TestAgentWriteback:
             await asyncio.sleep(0.05)
         assert _ae._agent_judge_inflight == 0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("judge_is_local,scored", [(False, False), (True, True)])
+    async def test_local_only_answer_is_scored_only_by_a_local_judge(self, judge_is_local, scored):
+        judge = AsyncMock(return_value=MagicMock(content="SELF_RATING: 5"))
+        with patch("services.agent_enrichment._kafka_publish", new=AsyncMock()), \
+             patch("services.agent_enrichment.AGENT_INGEST_JUDGE", True), \
+             patch("services.agent_enrichment.JUDGE_URL", "https://judge.example/v1"), \
+             patch("services.sovereignty._host_is_local", return_value=judge_is_local), \
+             patch("services.agent_enrichment._register_active_request", new=AsyncMock()), \
+             patch("services.agent_enrichment._deregister_active_request", new=AsyncMock()), \
+             patch("services.inference.ainvoke_judge_llm", new=judge):
+            await agent_writeback("what is X?", "x" * 200, "scope1", "user:u1", "u1", "model-a", "sess1",
+                                  None, MagicMock(), local_only=True)
+            await asyncio.sleep(0.05)
+        assert judge.await_count == int(scored)
+        assert _ae._agent_judge_inflight == 0
+
 
 # ── agent_graph_context ────────────────────────────────────────────────────────
 

@@ -64,6 +64,19 @@ async def test_store_writes_into_the_users_tenant(monkeypatch):
     c.store(chat_id="c", model="m", session_id="s", api_key_id="k")
     await asyncio.gather(*native_writeback._pending)
     assert write.await_args.args[:5] == (QUESTION["content"], "Velanit", c.scope, "user:u", "u")
+    assert write.await_args.kwargs["local_only"] is False
+
+
+@pytest.mark.asyncio
+async def test_store_passes_the_local_only_scope_on(monkeypatch):
+    write = AsyncMock()
+    monkeypatch.setattr(native_writeback, "agent_writeback", write)
+    monkeypatch.setattr(native_writeback, "_record_stage", AsyncMock())
+    c = NativeWriteback.for_request(TOOL_LOOP, "openai", "u", local_only=True)
+    c.feed_response({"choices": [{"finish_reason": "stop", "message": {"content": "Velanit"}}]})
+    c.store(chat_id="c", model="m", session_id="s", api_key_id="k")
+    await asyncio.gather(*native_writeback._pending)
+    assert write.await_args.kwargs["local_only"] is True
 
 
 @pytest.mark.asyncio

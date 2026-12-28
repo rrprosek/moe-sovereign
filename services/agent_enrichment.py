@@ -46,7 +46,7 @@ from config import (
     AGENT_CACHE_L0_TTL, AGENT_CACHE_MAX_LOOKUP_MS, AGENT_CACHE_MIN_CONF,
     AGENT_CACHE_TTL_DAYS, AGENT_INGEST_JUDGE, AGENT_INGEST_JUDGE_MAX_INFLIGHT,
     CACHE_MIN_RESPONSE_LEN, GRAPH_INGEST_MIN_RESPONSE_LEN,
-    JUDGE_MODEL, KAFKA_TOPIC_INGEST, KNOWLEDGE_BYPASS_THRESHOLD,
+    JUDGE_MODEL, JUDGE_URL, KAFKA_TOPIC_INGEST, KNOWLEDGE_BYPASS_THRESHOLD,
     MOE_USERDB_URL, POSTGRES_CHECKPOINT_URL,
 )
 from graph_rag.chains import chain_facts, identifiers
@@ -1039,7 +1039,7 @@ async def agent_writeback(
     query: str, answer: str, scope: str, tenant_id: str, user_id: str,
     source_model: str, session_id: str, redis_client, collection,
     path: str = "anthropic", api_key_id: str = "", evidence: str = "",
-    origin: str = "", promote: bool = True,
+    origin: str = "", promote: bool = True, local_only: bool = False,
 ) -> None:
     """Fire-and-forget write of a clean final agent answer into the agent
     cache (moe_agent_cache) and the Kafka ingestion topic.
@@ -1134,7 +1134,10 @@ async def agent_writeback(
     PROM_AGENT_WRITEBACK.labels(path=path_label, result="written").inc()
 
     if AGENT_INGEST_JUDGE and cacheable and promote:
-        if _claim_agent_judge_slot():
+        if not _judge_egress_allowed(local_only):
+            PROM_AGENT_INGEST.labels(stage="judge", result="skipped_egress").inc()
+            logger.info("agent_writeback: global judge is not local; local-only entry stays unpromoted")
+        elif _claim_agent_judge_slot():
             judge_task = asyncio.create_task(
                 _agent_judge_promote(query, answer, doc_id, metadata, scope, redis_client, collection,
                                       user_id=user_id, api_key_id=api_key_id, evidence=evidence)
@@ -1145,6 +1148,18 @@ async def agent_writeback(
             logger.info("agent_writeback: judge busy (%d scoring call(s) running); entry stays unpromoted",
                         _agent_judge_inflight)
     return None
+
+
+def _judge_egress_allowed(local_only: bool) -> bool:
+    """The scoring sends question and answer to the global judge; a local-only key must not reach a remote one."""
+    if not local_only:
+        return True
+    from services.sovereignty import EgressDenied, assert_egress_allowed
+    try:
+        assert_egress_allowed(JUDGE_URL or "", True)
+    except EgressDenied:
+        return False
+    return True
 
 
 # Every agent answer used to start its own judge call. On a judge node with a single slot those

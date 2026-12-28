@@ -317,7 +317,7 @@ async def forward_native(request, body: dict, endpoint: dict, user_ctx: dict, pe
                             status_code=422)
     writeback = None
     if mode == "enriched":
-        writeback = NativeWriteback.for_request(body, api, user_id)
+        writeback = NativeWriteback.for_request(body, api, user_id, local_only=local_only)
         # Stage trace feeds the live-monitoring diagram (agent branch); the
         # request id is the chat_id registered below.
         await _record_stage(request_id, "tool_entry", "started", "native_enriched")
