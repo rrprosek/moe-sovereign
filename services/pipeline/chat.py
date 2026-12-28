@@ -2046,6 +2046,7 @@ async def chat_completions(raw_request: Request, request: ChatCompletionRequest)
                 free_only=_free_only,
                 deliberation_activation=_auto_deliberation_activation,
                 query_embedding=_query_embedding or None,
+                user_id=user_id,
             )
             if dynamic_tmpl:
                 try:

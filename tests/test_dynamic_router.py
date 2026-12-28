@@ -534,3 +534,77 @@ async def test_user_conns_only_planner_and_judge_stay_on_user_connections():
         tmpl = await get_dynamic_template("Explain TCP", user_connections=conns)
         assert tmpl["planner_model"] == "operator-model:30b"
         assert tmpl["judge_model"] == "operator-model:30b"
+
+
+class _BlockedRedis:
+    def __init__(self, *blocked_ids):
+        self.keys = {f"moe:model_unavailable:{b}" for b in blocked_ids}
+
+    async def mget(self, keys):
+        return ["402" if k in self.keys else None for k in keys]
+
+
+@pytest.mark.asyncio
+async def test_blocked_models_are_skipped_for_their_owner_only(monkeypatch):
+    from services import dynamic_router as dr
+    import state
+
+    conns = {"own-cloud": {"url": "https://api.example.com/v1",
+                           "models_cache": [{"id": "chat-120b"}, {"id": "chat-8b"}]}}
+    rows = [("chat-120b@own-cloud", 131072, "{}", 120, "other", "[]"),
+            ("chat-8b@own-cloud", 131072, "{}", 8, "other", "[]")]
+    with patch.object(dr, "_onnx_session", _single_expert_session()), \
+         patch.object(dr, "_PLANNER_MODEL_ENV", ""), \
+         patch.object(dr, "_JUDGE_MODEL_ENV", ""), \
+         patch.object(dr, "_embedding_function", MagicMock(return_value=[[0.0] * 384])), \
+         patch.object(dr, "_match_template_candidates", AsyncMock(return_value=[])), \
+         patch.object(dr, "_get_cluster_state", AsyncMock(return_value=[])), \
+         patch.object(dr, "_save_template_to_db_and_cache", AsyncMock(return_value="moe-dyn-t")), \
+         patch.object(dr, "_get_pool", _metadata_pool(rows)), \
+         patch("random.random", return_value=1.0):
+        monkeypatch.setattr(state, "redis_client", _BlockedRedis("user:u1:chat-120b@own-cloud"), raising=False)
+        tmpl = await get_dynamic_template("Explain TCP", user_connections=conns,
+                                          user_conns_only=True, user_id="u1")
+        assert tmpl["experts"]["general"]["models"][0]["model"] == "chat-8b"
+        assert tmpl["planner_model"] == tmpl["judge_model"] == "chat-8b@own-cloud"
+
+        # Another user's connection of the same name has its own key and credits.
+        tmpl = await get_dynamic_template("Explain TCP", user_connections=conns,
+                                          user_conns_only=True, user_id="u2")
+        assert tmpl["experts"]["general"]["models"][0]["model"] == "chat-120b"
+
+        # Everything blocked: route anyway instead of compiling a template without experts.
+        monkeypatch.setattr(state, "redis_client", _BlockedRedis(
+            "user:u1:chat-120b@own-cloud", "user:u1:chat-8b@own-cloud"), raising=False)
+        tmpl = await get_dynamic_template("Explain TCP", user_connections=conns,
+                                          user_conns_only=True, user_id="u1")
+        assert tmpl["experts"]["general"]["models"][0]["model"] == "chat-120b"
+
+
+@pytest.mark.asyncio
+async def test_cached_template_with_blocked_expert_is_skipped_but_kept(monkeypatch):
+    from services import dynamic_router as dr
+    import state
+
+    blocked = _tmpl("big", "OPS-CLOUD")
+    usable = _tmpl("lan-model:8b", "LAN-GPU")
+    mock_cur = AsyncMock()
+    mock_cur.fetchone.side_effect = [{"config_json": json.dumps(blocked)}, {"config_json": json.dumps(usable)}]
+    mock_conn = AsyncMock()
+    mock_conn.cursor = MagicMock()
+    mock_conn.cursor.return_value.__aenter__.return_value = mock_cur
+    collection = MagicMock()
+    monkeypatch.setattr(state, "redis_client", _BlockedRedis("big@OPS-CLOUD"), raising=False)
+    with patch.object(dr, "_onnx_session", MagicMock()), \
+         patch.object(dr, "INFERENCE_SERVERS_LIST", _SCOPE_SERVERS), \
+         patch.object(dr, "MOE_USERDB_URL", "postgresql://x"), \
+         patch.object(dr, "_template_collection", collection), \
+         patch.object(dr, "_match_template_candidates",
+                      AsyncMock(return_value=[("moe-dyn-blocked", "B"), ("moe-dyn-usable", "U")])), \
+         patch.object(dr, "_get_cluster_state", AsyncMock(return_value=[])), \
+         patch.object(dr, "_repin_cached_roles", AsyncMock()), \
+         patch.object(dr, "_get_pool", MagicMock()) as pool:
+        pool.return_value.connection.return_value.__aenter__.return_value = mock_conn
+        tmpl = await get_dynamic_template("Explain TCP", user_id="u1")
+    assert tmpl["id"] == "moe-dyn-usable"
+    collection.delete.assert_not_called()

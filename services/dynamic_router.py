@@ -13,7 +13,7 @@ import chromadb
 from chromadb.utils import embedding_functions
 
 import state
-from services import free_policy, routing_patterns
+from services import free_policy, model_availability, routing_patterns
 from admin_ui.database import _get_pool, log_dynamic_template_feedback
 from config import (
     MOE_USERDB_URL, URL_MAP, API_TYPE_MAP, TOKEN_MAP, INFERENCE_SERVERS_LIST,
@@ -1083,6 +1083,63 @@ def _global_endpoint_locality(cluster_models: Sequence[dict]) -> dict[str, bool]
     return local
 
 
+def _is_user_connection_endpoint(
+    ep: str, offered: dict[str, set[str]], user_conns_only: bool, global_endpoints: dict[str, bool],
+) -> bool:
+    """Whether a template endpoint resolves to the user's own connection."""
+    return ep in offered and (user_conns_only or ep not in global_endpoints)
+
+
+def _pool_availability_id(m: dict, user_id: str) -> str:
+    """Blocklist id of a routing pool entry (see services.model_availability)."""
+    return model_availability.availability_id(
+        m.get("model_name", ""), m.get("endpoint", ""),
+        owner=(user_id or "anon") if m.get("user_conn") else "",
+    )
+
+
+async def _without_blocked_models(models: list, user_id: str) -> list:
+    """Drops models whose provider recently rejected calls.
+
+    Keeps the full pool when every model is blocked: trying a model that may
+    have recovered beats compiling a template without experts.
+    """
+    blocked = await model_availability.unavailable(_pool_availability_id(m, user_id) for m in models)
+    if not blocked:
+        return models
+    available = [m for m in models if _pool_availability_id(m, user_id) not in blocked]
+    if not available:
+        logger.warning("Dynamic routing: every candidate model is blocked, ignoring the blocklist")
+        return models
+    logger.info("Dynamic routing: skipping blocked models %s", ", ".join(sorted(blocked)))
+    return available
+
+
+async def _blocked_template_expert(
+    config: dict,
+    *,
+    user_id: str,
+    global_only: bool,
+    user_conns_only: bool,
+    user_connections: Optional[dict],
+    global_endpoints: dict[str, bool],
+) -> Optional[str]:
+    """First expert model of a template that is currently blocked for this user, if any."""
+    offered = _user_connection_models({} if global_only else user_connections)
+    ids: dict[str, str] = {}
+    for cat_cfg in (config.get("experts") or {}).values():
+        for m in (cat_cfg or {}).get("models") or []:
+            if not isinstance(m, dict):
+                continue
+            model, ep = str(m.get("model") or ""), str(m.get("endpoint") or "")
+            own = _is_user_connection_endpoint(ep, offered, user_conns_only, global_endpoints)
+            key = model_availability.availability_id(model, ep, owner=(user_id or "anon") if own else "")
+            if key:
+                ids[key] = f"{model}@{ep}"
+    blocked = await model_availability.unavailable(ids)
+    return next((ids[k] for k in ids if k in blocked), None)
+
+
 def _template_scope_violation(
     config: dict,
     *,
@@ -1118,7 +1175,7 @@ def _template_scope_violation(
 
     for role, model, ep in roles:
         # Expert resolution prefers a global endpoint over a same-named private connection.
-        if ep in offered and (user_conns_only or ep not in global_endpoints):
+        if _is_user_connection_endpoint(ep, offered, user_conns_only, global_endpoints):
             if model not in offered[ep]:
                 return f"{role} {model}@{ep} is not offered by this user's connection"
             if local_only and not _is_local_url(user_conns[ep].get("url", "")):
@@ -1168,6 +1225,7 @@ async def get_dynamic_template(
     deliberation_activation: str = "adaptive",
     query_embedding: Optional[Sequence[float]] = None,
     free_only: bool = False,
+    user_id: str = "",
 ) -> Optional[dict]:
     """Main service entrypoint: matching, ONNX routing, cluster mapping, scoring and allocation.
 
@@ -1177,6 +1235,8 @@ async def get_dynamic_template(
         user_connections: User's private connections dictionary.
         global_only:      When True, restrict to global admin-defined endpoints.
         user_conns_only:  When True, restrict to user-created connections.
+        user_id:          Owner of ``user_connections``; models its provider
+                           rejected for this user are skipped (model_availability).
         query_embedding:  BGE embedding of `prompt`, when the caller already
                            computed one (e.g. services/pipeline/chat.py, for
                            reuse in AgentState). Reused for RouteLLM instead
@@ -1237,6 +1297,21 @@ async def get_dynamic_template(
             )
             if violation:
                 logger.info("Dynamic routing: cached template %s skipped, %s", tmpl_id, violation)
+                continue
+            # Temporary and possibly user-specific: skip, keep it for later requests.
+            blocked_expert = await _blocked_template_expert(
+                cached_config,
+                user_id=user_id,
+                global_only=global_only,
+                user_conns_only=user_conns_only,
+                user_connections=user_connections,
+                global_endpoints=global_endpoints,
+            )
+            if blocked_expert:
+                logger.info(
+                    "Dynamic routing: cached template %s skipped, expert %s is blocked",
+                    tmpl_id, blocked_expert,
+                )
                 continue
             if not user_conns_only:
                 await _repin_cached_roles(cached_config, local_only)
@@ -1307,6 +1382,7 @@ async def get_dynamic_template(
                         "endpoint":   conn_name,
                         "is_warmed":  False,
                         "is_local":   _is_local_url(conn_cfg.get("url", "")),
+                        "user_conn":  True,
                     })
             if user_pool:
                 models.extend(user_pool)
@@ -1317,6 +1393,8 @@ async def get_dynamic_template(
         if not models:
             logger.warning("Dynamic routing: no active models discovered on endpoints.")
             return None
+        # Also keeps blocked models out of the planner/judge choice below.
+        models = await _without_blocked_models(models, user_id)
 
         # Fetch model metadata profiles from DB
         model_metadata = {}
