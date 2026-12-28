@@ -55,7 +55,7 @@ async def test_commit_is_logically_once_and_reused(monkeypatch):
     async def episode_sink():
         calls["episode"] += 1
 
-    async def sinks(_payload):
+    async def sinks(_payload, _judge_state=None):
         return {"cache": cache_sink, "episode": episode_sink}
 
     monkeypatch.setattr(commit, "_sink_map", sinks)
@@ -82,7 +82,7 @@ async def test_partial_retry_runs_only_failed_sink(monkeypatch):
         if calls["flaky"] == 1:
             raise RuntimeError("injected")
 
-    async def sinks(_payload):
+    async def sinks(_payload, _judge_state=None):
         return {"stable": stable, "flaky": flaky}
 
     monkeypatch.setattr(commit, "_sink_map", sinks)
@@ -98,7 +98,7 @@ async def test_partial_retry_runs_only_failed_sink(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_node_never_commits_without_explicit_quality_pass(monkeypatch):
-    async def forbidden(_payload):
+    async def forbidden(_payload, _judge_state=None):
         raise AssertionError("sink construction must not run")
 
     monkeypatch.setattr(commit, "_sink_map", forbidden)
@@ -196,7 +196,7 @@ async def test_commit_completes_despite_redis_outage(monkeypatch):
     async def cache_sink():
         calls["cache"] += 1
 
-    async def sinks(_payload):
+    async def sinks(_payload, _judge_state=None):
         return {"cache": cache_sink}
 
     monkeypatch.setattr(commit, "_sink_map", sinks)
@@ -266,3 +266,149 @@ def test_elapsed_ms_from_deadline():
     state_ = {"request_deadline_monotonic": _time.monotonic() + commit.ORCHESTRATION_TIMEOUT - 2.0}
     assert 1500 <= commit._elapsed_ms(state_) <= 5000
     assert commit._elapsed_ms({}) == 0
+
+
+_JUDGE_STATE = {
+    "response_id": "req-judge",
+    "user_id": "u1",
+    "local_only_routing": False,
+    "judge_model_override": "nvidia/nemotron:free",
+    "judge_url_override": "https://openrouter.ai/api/v1",
+    "judge_token_override": "sk-secret-token",
+    "judge_num_ctx": 0,
+    "input": "TEST OK",
+    "final_response": "TEST OK",
+}
+
+
+def test_request_judge_token_stays_out_of_the_frozen_payload():
+    payload = commit.build_response_commit_payload(_JUDGE_STATE)
+    assert payload["self_eval_request_judge"] is True
+    assert "sk-secret-token" not in str(payload)
+    assert commit.build_response_commit_payload({"input": "q", "final_response": "a"})["self_eval_request_judge"] is False
+
+
+def test_request_judge_state_carries_template_judge_and_scope():
+    judge = commit.request_judge_state({**_JUDGE_STATE, "local_only_routing": True})
+    assert judge["judge_model_override"] == "nvidia/nemotron:free"
+    assert judge["judge_url_override"] == "https://openrouter.ai/api/v1"
+    assert judge["judge_token_override"] == "sk-secret-token"
+    assert judge["user_id"] == "u1" and judge["local_only_routing"] is True
+    assert commit.request_judge_state({"input": "q"}) is None
+
+
+async def _self_eval_calls(monkeypatch, payload, judge_state):
+    import asyncio
+    import services.helpers as helpers
+
+    calls = []
+
+    async def fake_self_evaluate(*args, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(helpers, "_self_evaluate", fake_self_evaluate)
+    sinks = await commit._sink_map(payload, judge_state)
+    await sinks["self_evaluate_queued"]()
+    await asyncio.sleep(0)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_self_evaluation_runs_on_the_request_judge(monkeypatch):
+    payload = commit.build_response_commit_payload(_JUDGE_STATE)
+    judge = commit.request_judge_state(_JUDGE_STATE)
+    calls = await _self_eval_calls(monkeypatch, payload, judge)
+    assert calls and calls[0]["judge_state"] == judge
+
+
+@pytest.mark.asyncio
+async def test_self_evaluation_without_the_request_judge_is_skipped_not_global(monkeypatch):
+    payload = commit.build_response_commit_payload(_JUDGE_STATE)
+    assert await _self_eval_calls(monkeypatch, payload, None) == []
+    plain = commit.build_response_commit_payload({"input": "q", "final_response": "a"})
+    calls = await _self_eval_calls(monkeypatch, plain, None)
+    assert calls and calls[0]["judge_state"] is None
+
+
+@pytest.mark.asyncio
+async def test_self_evaluate_uses_request_judge_instead_of_global(monkeypatch):
+    from types import SimpleNamespace
+    import services.helpers as helpers
+
+    seen = {}
+
+    async def request_judge(state_, prompt, max_retries=3, **_kw):
+        seen["state"] = state_
+        seen["retries"] = max_retries
+        return SimpleNamespace(content="SELF_RATING: 5")
+
+    async def global_judge(_prompt):
+        raise AssertionError("global judge must not run")
+
+    async def record(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(helpers, "_invoke_judge_with_retry", request_judge)
+    monkeypatch.setattr(helpers, "ainvoke_judge_llm", global_judge)
+    monkeypatch.setattr(helpers._telemetry, "record_self_score", record)
+    monkeypatch.setattr(helpers.state, "redis_client", None)
+    judge = commit.request_judge_state(_JUDGE_STATE)
+    await helpers._self_evaluate("req-judge", "q", "a", "", judge_state=judge)
+    assert seen == {"state": judge, "retries": 1}
+
+
+@pytest.mark.asyncio
+async def test_self_evaluate_records_no_score_when_request_judge_is_unavailable(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import services.helpers as helpers
+
+    async def request_judge(*_a, **_kw):
+        return SimpleNamespace(content="[Judge unavailable after 1 retries: 429]")
+
+    recorded = []
+
+    async def record(*args, **_kw):
+        recorded.append(args)
+
+    monkeypatch.setattr(helpers, "_invoke_judge_with_retry", request_judge)
+    monkeypatch.setattr(helpers._telemetry, "record_self_score", record)
+    monkeypatch.setattr(helpers.state, "redis_client", None)
+    await helpers._self_evaluate("req-judge", "q", "a", "", judge_state=commit.request_judge_state(_JUDGE_STATE))
+    await asyncio.sleep(0)
+    assert recorded == []
+
+
+def test_local_only_request_without_template_judge_rates_through_the_egress_guard():
+    local = {"input": "q", "final_response": "a", "user_id": "u1", "local_only_routing": True}
+    assert commit.build_response_commit_payload(local)["self_eval_request_judge"] is True
+    judge = commit.request_judge_state(local)
+    assert judge["local_only_routing"] is True
+    assert judge["judge_model_override"] == "" and judge["judge_url_override"] == ""
+
+
+@pytest.mark.asyncio
+async def test_self_evaluate_records_no_score_when_the_judge_violates_local_only(monkeypatch):
+    import asyncio
+    import services.helpers as helpers
+    from services.sovereignty import EgressDenied
+
+    async def request_judge(*_a, **_kw):
+        raise EgressDenied("local_only routing: endpoint 'judge.example' is not a local/allowlisted host")
+
+    async def global_judge(_prompt):
+        raise AssertionError("the unguarded global judge must not run")
+
+    recorded = []
+
+    async def record(*args, **_kw):
+        recorded.append(args)
+
+    monkeypatch.setattr(helpers, "_invoke_judge_with_retry", request_judge)
+    monkeypatch.setattr(helpers, "ainvoke_judge_llm", global_judge)
+    monkeypatch.setattr(helpers._telemetry, "record_self_score", record)
+    monkeypatch.setattr(helpers.state, "redis_client", None)
+    local = {"input": "q", "user_id": "u1", "local_only_routing": True}
+    await helpers._self_evaluate("req-local", "q", "a", "", judge_state=commit.request_judge_state(local))
+    await asyncio.sleep(0)
+    assert recorded == []

@@ -36,7 +36,7 @@ from parsing import _truncate_history as _truncate_history_pure
 from services.templates import _read_expert_templates
 from services.kafka import _kafka_publish
 from services.llm_instances import search
-from services.inference import ainvoke_judge_llm
+from services.inference import ainvoke_judge_llm, _invoke_judge_with_retry
 from web_search import _web_search_with_citations as _web_search_with_citations_impl
 
 logger = logging.getLogger("MOE-SOVEREIGN")
@@ -395,8 +395,16 @@ async def _self_evaluate(
     chroma_id: str,
     template_name: str = "",
     complexity: str = "",
+    judge_state: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Judge LLM evaluates its own response async — does not block the response to the user."""
+    """Judge LLM evaluates its own response async — does not block the response to the user.
+
+    judge_state: the request's resolved judge (template overrides, user_id,
+    local_only_routing). When given, the rating runs on that judge instead of
+    the global JUDGE_MODEL, so it stays inside the request's routing scope; a
+    local-only request without a template judge keeps the global judge but
+    passes the egress guard. A judge that is unavailable or outside the
+    request's egress policy skips the rating instead of recording a score."""
     try:
         eval_prompt = (
             "Rate the following answer on a scale of 1–5.\n"
@@ -405,7 +413,13 @@ async def _self_evaluate(
             f"ANSWER: {answer[:600]}\n\n"
             "Reply ONLY with: SELF_RATING: N"
         )
-        eval_res = await ainvoke_judge_llm(eval_prompt)
+        if judge_state:
+            eval_res = await _invoke_judge_with_retry(dict(judge_state), eval_prompt, max_retries=1)
+            if str(getattr(eval_res, "content", "") or "").startswith("[Judge unavailable"):
+                logger.debug("Self-evaluation skipped: request judge unavailable")
+                return
+        else:
+            eval_res = await ainvoke_judge_llm(eval_prompt)
         m = re.search(r'SELF_RATING:\s*([1-5])', eval_res.content)
         score = int(m.group(1)) if m else 3
         PROM_SELF_EVAL.observe(score)
