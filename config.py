@@ -409,6 +409,9 @@ TRIVIAL_FAST_PATH_CATEGORY = os.getenv("TRIVIAL_FAST_PATH_CATEGORY", "general")
 # answers keep the cost saving; only genuine garbage escalates. Disable to keep
 # the strict "trivial never touches T2" behaviour.
 TRIVIAL_LOW_CONF_RESCUE_ENABLED = os.getenv("TRIVIAL_LOW_CONF_RESCUE_ENABLED", "true").lower() in ("1", "true", "yes")
+# When every expert of a planner-free trivial task fails (402, timeout, ...),
+# answer once with the request's judge model instead of returning no answer.
+TRIVIAL_JUDGE_RESCUE_ENABLED = os.getenv("TRIVIAL_JUDGE_RESCUE_ENABLED", "true").lower() in ("1", "true", "yes")
 EXPERT_TIER_BOUNDARY_B    = float(os.getenv("EXPERT_TIER_BOUNDARY_B",   "20"))
 EXPERT_MIN_SCORE          = float(os.getenv("EXPERT_MIN_SCORE",         "0.3"))
 EXPERT_MIN_DATAPOINTS     = int(os.getenv("EXPERT_MIN_DATAPOINTS",      "5"))

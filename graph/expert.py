@@ -22,7 +22,8 @@ from config import (
     CACHE_HIT_THRESHOLD, SOFT_CACHE_THRESHOLD, SOFT_CACHE_MAX_EXAMPLES,
     ROUTE_THRESHOLD, ROUTE_GAP, CACHE_MIN_RESPONSE_LEN,
     EXPERT_TIER_BOUNDARY_B, EXPERT_MIN_SCORE, EXPERT_MIN_DATAPOINTS,
-    TRIVIAL_LOW_CONF_RESCUE_ENABLED,
+    TRIVIAL_LOW_CONF_RESCUE_ENABLED, TRIVIAL_JUDGE_RESCUE_ENABLED,
+    JUDGE_MODEL, JUDGE_ENDPOINT_NAME,
     BENCHMARK_SHADOW_TEMPLATE, BENCHMARK_SHADOW_RATE,
     MCP_URL, GRAPH_VIA_MCP, MAX_GRAPH_CONTEXT_CHARS,
     LITELLM_URL, _SEARXNG_URL, _WEB_SEARCH_FALLBACK_DDG,
@@ -53,6 +54,7 @@ from services.inference import (
     _audit_create, _audit_complete, _ollama_answer_content,
 )
 from services.endpoint_options import accepts_ollama_options
+from services.trivial_fast_path import request_judge_expert, trivial_judge_rescue_model
 from services.routing import (
     _resolve_user_experts, _resolve_template_prompts, _server_info, _is_endpoint_error,
 )
@@ -1384,6 +1386,31 @@ async def expert_worker(state_: AgentState):
 
         return task_results
 
+    async def run_task_with_trivial_rescue(i: int, task: dict) -> List[dict]:
+        task_results = await run_task(i, task)
+        if not TRIVIAL_JUDGE_RESCUE_ENABLED:
+            return task_results
+        rescue_cfg = trivial_judge_rescue_model(
+            state_, task_results,
+            request_judge_expert(state_, JUDGE_MODEL, JUDGE_ENDPOINT_NAME, INFERENCE_SERVERS_LIST),
+        )
+        if rescue_cfg is None:
+            return task_results
+        cat = task.get("category", "general")
+        logger.warning(
+            "?? Trivial rescue [%s]: all %d expert call(s) failed, answering with the judge %s",
+            cat, len(task_results), rescue_cfg["model"],
+        )
+        await _report(f"?? Trivial rescue: experts failed, answering with {rescue_cfg['model']}")
+        try:
+            rescue = await run_single(rescue_cfg, task, i + 1, len(task_results) + 1)
+        except RequestDeadlineExceeded:
+            raise
+        except Exception as exc:
+            logger.warning("?? Trivial rescue failed: %s", exc)
+            return task_results
+        return [*task_results, rescue]
+
     async def run_moderated_request() -> Optional[List[dict]]:
         """Run one request-level moderated debate across planned domains."""
 
@@ -1990,7 +2017,7 @@ async def expert_worker(state_: AgentState):
             )
 
         level_groups = await asyncio.gather(
-            *[run_task(i, task) for i, task in injected_level]
+            *[run_task_with_trivial_rescue(i, task) for i, task in injected_level]
         )
         level_results = [r for group in level_groups for r in group]
         all_results.extend(level_results)

@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from parsing import _expert_failure_model, _is_expert_failure
+from services.endpoint_options import accepts_ollama_options
 from services.legal_refs import mentions_statute
 from prompts import (
     _DATA_DETECT,
@@ -132,6 +134,77 @@ def has_moe_auto_preflight_expert(
         return False
     category = fast_path_category(global_experts, preferred_category)
     return _has_enabled_model(global_experts.get(category))
+
+
+def _base_url(url: str) -> str:
+    return (url or "").rstrip("/").removesuffix("/v1")
+
+
+def request_judge_expert(
+    request_state: Mapping[str, Any],
+    judge_model: str,
+    judge_endpoint: str,
+    servers: Any = (),
+) -> dict | None:
+    """Expert config for the judge the request synthesises with.
+
+    A template's judge override (model, URL, token) wins over the global
+    ``JUDGE_MODEL``/``JUDGE_ENDPOINT``, as in the merger. An override on a
+    configured inference server keeps node selection; any other URL (a user
+    connection) is called directly.
+    """
+    model = str(request_state.get("judge_model_override") or "").strip()
+    if not model:
+        return {"model": judge_model, "endpoint": judge_endpoint or "", "_tier": 1} if judge_model else None
+    url = str(request_state.get("judge_url_override") or "").strip()
+    if not url:
+        return {"model": model, "endpoint": "", "_tier": 1}
+    for server in servers or ():
+        if server.get("name") and _base_url(server.get("url") or "") == _base_url(url):
+            return {"model": model, "endpoint": server["name"], "_tier": 1}
+    token = str(request_state.get("judge_token_override") or "").strip() or "ollama"
+    return {
+        "model": model,
+        "endpoint": "judge",
+        "_tier": 1,
+        "_user_conn_url": url,
+        "_user_conn_token": token,
+        "_user_conn_api_type": "ollama" if accepts_ollama_options(url, token) else "openai",
+    }
+
+
+def _is_answer(result: Mapping[str, Any]) -> bool:
+    text = str(result.get("res") or "")
+    return bool(result.get("model_cat")) and bool(text.strip()) and not _is_expert_failure(text)
+
+
+def trivial_judge_rescue_model(
+    request_state: Mapping[str, Any],
+    task_results: list,
+    judge_cfg: Mapping[str, Any] | None,
+) -> dict | None:
+    """Return ``judge_cfg`` when it should answer a trivial task whose experts all failed.
+
+    Only the planner-free trivial path qualifies: its prompt is context-free,
+    so the request's judge can answer it like a general expert. Keys limited
+    to their own connections are rescued only by a judge on such a connection.
+    """
+    if not judge_cfg or not judge_cfg.get("model"):
+        return None
+    moe_modes = (request_state.get("user_permissions") or {}).get("moe_mode") or ()
+    if (
+        not request_state.get("trivial_fast_path")
+        or request_state.get("complexity_level") != "trivial"
+        or ("moe-auto:user-conns-only" in moe_modes and not judge_cfg.get("_user_conn_url"))
+        or not task_results
+        or any(_is_answer(result) for result in task_results)
+        or any(
+            _expert_failure_model(str(result.get("res") or "")) == judge_cfg["model"]
+            for result in task_results
+        )
+    ):
+        return None
+    return dict(judge_cfg)
 
 
 def is_moe_auto_preflight_eligible(

@@ -1,13 +1,19 @@
 """The planner fast-path must remain narrower than precision/retrieval routes."""
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from graph.expert import expert_worker
 from graph.planner import _trivial_fast_path_eligible
 from services.trivial_fast_path import (
     has_moe_auto_preflight_expert,
     is_moe_auto_preflight_eligible,
+    request_judge_expert,
+    trivial_judge_rescue_model,
 )
 
 
@@ -196,3 +202,115 @@ def test_moe_auto_template_needs_enabled_fast_path_expert(extra, expected):
     state = {"input": "TEST OK", **extra}
     assert _trivial_fast_path_eligible(state, "trivial", "general") is expected
 
+
+_SERVERS = [{"name": "gpu-1", "url": "http://10.0.0.5:11434/v1"}]
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        pytest.param({}, {"model": "judge", "endpoint": "gpu-0", "_tier": 1}, id="global-judge"),
+        pytest.param(
+            {"judge_model_override": "tj", "judge_url_override": "http://10.0.0.5:11434"},
+            {"model": "tj", "endpoint": "gpu-1", "_tier": 1}, id="template-judge-on-server",
+        ),
+        pytest.param(
+            {"judge_model_override": "tj"}, {"model": "tj", "endpoint": "", "_tier": 1},
+            id="template-judge-floating",
+        ),
+    ],
+)
+def test_rescue_uses_the_judge_the_request_synthesises_with(state, expected):
+    assert request_judge_expert(state, "judge", "gpu-0", _SERVERS) == expected
+
+
+def test_template_judge_on_a_user_connection_is_called_directly():
+    cfg = request_judge_expert(
+        {"judge_model_override": "tj", "judge_url_override": "https://api.example.com/v1",
+         "judge_token_override": "sk-user"},
+        "judge", "gpu-0", _SERVERS,
+    )
+    assert cfg["_user_conn_url"] == "https://api.example.com/v1"
+    assert cfg["_user_conn_token"] == "sk-user"
+    assert cfg["_user_conn_api_type"] == "openai"
+
+
+_FAILED = [
+    {"res": "[kimi-k3 ERROR]: Error code: 402 - Payment Required", "model_cat": None},
+    {"res": "[kimi-k3.1-pro ERROR]: Error code: 402 - Payment Required", "model_cat": None},
+]
+_TRIVIAL_STATE = {"trivial_fast_path": True, "complexity_level": "trivial"}
+_JUDGE = {"model": "qwen4:35b-a3b", "endpoint": "", "_tier": 1}
+_USER_CONNS_ONLY = {**_TRIVIAL_STATE, "user_permissions": {"moe_mode": ["moe-auto:user-conns-only"]}}
+
+
+def test_trivial_task_without_any_expert_answer_falls_back_to_the_judge():
+    assert trivial_judge_rescue_model(_TRIVIAL_STATE, _FAILED, _JUDGE) == _JUDGE
+
+
+def test_user_conns_only_key_is_rescued_by_a_judge_on_its_connection():
+    judge = {**_JUDGE, "_user_conn_url": "https://api.example.com/v1"}
+    assert trivial_judge_rescue_model(_USER_CONNS_ONLY, _FAILED, judge) == judge
+
+
+@pytest.mark.parametrize(
+    ("state", "results", "judge"),
+    [
+        pytest.param(
+            _TRIVIAL_STATE,
+            [*_FAILED, {"res": "[KIMI-K3 / general]: TEST OK", "model_cat": "kimi-k3::general"}],
+            _JUDGE, id="one-expert-answered",
+        ),
+        pytest.param(
+            _TRIVIAL_STATE,
+            [{"res": "The log said [x ERROR]: disk full", "model_cat": "kimi-k3::general"}],
+            _JUDGE, id="answer-quoting-an-error",
+        ),
+        pytest.param({**_TRIVIAL_STATE, "trivial_fast_path": False}, _FAILED, _JUDGE, id="planned-task"),
+        pytest.param(_USER_CONNS_ONLY, _FAILED, _JUDGE, id="user-conns-only-global-judge"),
+        pytest.param(
+            _TRIVIAL_STATE, [{"res": "[qwen4:35b-a3b ERROR]: VRAM/HTTP", "model_cat": None}],
+            _JUDGE, id="judge-failed-already",
+        ),
+        pytest.param(_TRIVIAL_STATE, [], _JUDGE, id="no-expert-ran"),
+        pytest.param(_TRIVIAL_STATE, _FAILED, None, id="no-judge"),
+    ],
+)
+def test_trivial_rescue_only_replaces_a_task_without_any_answer(state, results, judge):
+    assert trivial_judge_rescue_model(state, results, judge) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("judge_state", "judge"),
+    [
+        pytest.param({}, "qwen4:35b-a3b", id="global-judge"),
+        pytest.param({"judge_model_override": "tmpl-judge"}, "tmpl-judge", id="template-judge"),
+    ],
+)
+async def test_trivial_task_is_answered_by_the_judge_when_every_expert_fails(judge_state, judge):
+    async def invoke(llm, url, messages, **kwargs):
+        if kwargs["model"] != judge:
+            raise RuntimeError("Error code: 402 - Payment Required")
+        return SimpleNamespace(content="TEST OK", usage_metadata={"input_tokens": 1, "output_tokens": 1}), False
+
+    state = {
+        "input": "TEST OK", "mode": "auto", "chat_history": [], "conflict_registry": [],
+        "plan": [{"id": "task-1", "category": "general", "task": "TEST OK"}],
+        "user_experts": {"general": [{"model": "kimi-k3", "endpoint": "cloud", "_tier": 1}]},
+        "trivial_fast_path": True, "complexity_level": "trivial", "force_tier1": True,
+        **judge_state,
+    }
+    with patch("config.JMOE_DEBATE_ENABLED", False), \
+         patch("graph.expert.JUDGE_MODEL", "qwen4:35b-a3b"), \
+         patch("graph.expert._invoke_llm_with_fallback", invoke), \
+         patch("graph.expert._get_expert_score", AsyncMock(return_value=0.8)), \
+         patch("graph.expert.assign_gpu", AsyncMock(return_value=0)), \
+         patch("context_budget.get_model_ctx_async", AsyncMock(return_value=32768)), \
+         patch("graph.expert._select_node", AsyncMock(return_value={
+             "name": "local", "url": "http://127.0.0.1:9/v1", "token": "t", "api_type": "openai"})):
+        result = await asyncio.wait_for(expert_worker(state), timeout=3.0)
+
+    assert result["expert_results"][0].startswith("[kimi-k3 ERROR]")
+    assert result["expert_results"][-1].startswith(f"[{judge.upper()} / general]: TEST OK")
+    assert result["task_events"][0]["status"] == "completed"
